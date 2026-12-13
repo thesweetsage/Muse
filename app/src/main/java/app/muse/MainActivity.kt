@@ -185,6 +185,52 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        /** Reads the start of a shop's product page (GET only), so the app can find the price on it. */
+        @JavascriptInterface
+        fun fetchPage(id: String, url: String) {
+            pool.execute {
+                var status = 0
+                var text = ""
+                try {
+                    val target = URL(url)
+                    if (target.protocol != "https") throw IllegalArgumentException("https only")
+                    val conn = target.openConnection() as HttpURLConnection
+                    conn.instanceFollowRedirects = true
+                    conn.connectTimeout = 10_000
+                    conn.readTimeout = 15_000
+                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
+                    conn.setRequestProperty("Accept", "text/html,application/xhtml+xml")
+                    conn.setRequestProperty("Accept-Language", "pt-PT,pt;q=0.9,en;q=0.8")
+                    status = conn.responseCode
+                    if (status < 400) {
+                        val buf = CharArray(8192)
+                        val sb = StringBuilder()
+                        conn.inputStream.bufferedReader(Charsets.UTF_8).use { r ->
+                            while (sb.length < 1_500_000) {
+                                val n = r.read(buf)
+                                if (n < 0) break
+                                sb.append(buf, 0, n)
+                            }
+                        }
+                        text = sb.toString()
+                    }
+                    conn.disconnect()
+                } catch (e: Exception) {
+                    status = 0
+                    text = ""
+                }
+                val encoded = Base64.encodeToString(text.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                runOnUiThread {
+                    if (!isDestroyed) {
+                        web.evaluateJavascript(
+                            "window.__museResp && window.__museResp(${JSONObject.quote(id)}, $status, '$encoded')",
+                            null
+                        )
+                    }
+                }
+            }
+        }
+
         @JavascriptInterface
         fun openUrl(url: String) {
             if (url.startsWith("https://")) runOnUiThread { openExternal(url) }

@@ -185,6 +185,64 @@ function http(method, url, headers, body) {
     .then(async (r) => ({ status: r.status, text: await r.text() }))
     .catch(() => ({ status: 0, text: '' }));
 }
+/* ---------- prices from the shop's own product page ---------- */
+function pageGet(url) {
+  if (!(window.MuseNative && window.MuseNative.fetchPage)) return Promise.resolve({ status: 0, text: '' });
+  return new Promise((resolve) => {
+    const id = String(++reqSeq);
+    waiting[id] = resolve;
+    window.MuseNative.fetchPage(id, url);
+  });
+}
+function toNumber(str) {
+  let t = String(str).replace(/[^\d.,]/g, '');
+  if (/,\d{1,2}$/.test(t)) t = t.replace(/\./g, '').replace(',', '.');
+  else t = t.replace(/,/g, '');
+  const n = parseFloat(t);
+  return Number.isFinite(n) && n > 0.5 && n < 5000 ? n : null;
+}
+function parsePrice(html) {
+  const metaVal = (names) => {
+    for (const n of names) {
+      const a = new RegExp(`<meta[^>]+(?:property|name|itemprop)=["']${n}["'][^>]*content=["']([^"']+)["']`, 'i').exec(html)
+        || new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]*(?:property|name|itemprop)=["']${n}["']`, 'i').exec(html);
+      if (a) return a[1];
+    }
+    return null;
+  };
+  let amount = metaVal(['product:price:amount', 'og:price:amount', 'price']);
+  let currency = metaVal(['product:price:currency', 'og:price:currency', 'priceCurrency']);
+  if (!amount) {
+    const ld = /"price"\s*:\s*"?(\d[\d.,]*)"?/.exec(html);
+    if (ld) amount = ld[1];
+    const cur = /"priceCurrency"\s*:\s*"([A-Z]{3})"/.exec(html);
+    if (cur) currency = currency || cur[1];
+  }
+  if (!amount) {
+    const sym = /"amountWithSymbol"\s*:\s*"([^"]{1,20})"/.exec(html) || /"(?:salePrice|currentPrice|finalPrice)"\s*:\s*\{[^}]*"amount"\s*:\s*"?(\d[\d.,]*)/.exec(html);
+    if (sym) { amount = sym[1]; if (/€/.test(sym[1])) currency = 'EUR'; }
+  }
+  const value = amount ? toNumber(amount) : null;
+  if (value == null) return null;
+  const cur = (currency || 'EUR').toUpperCase();
+  const shown = cur === 'EUR' ? '€' + value.toFixed(2) : cur === 'USD' ? '$' + value.toFixed(2) : cur === 'GBP' ? '£' + value.toFixed(2) : value.toFixed(2) + ' ' + cur;
+  return { price: shown, value: cur === 'EUR' ? value : null };
+}
+async function fillPrices(items, onDone) {
+  const todo = items.filter((p) => !p.price && !p.priceTried).slice(0, 16);
+  await Promise.all(todo.map(async (p) => {
+    p.priceTried = true;
+    try {
+      const r = await pageGet(p.link);
+      if (r.status && r.status < 400 && r.text) {
+        const found = parsePrice(r.text);
+        if (found) { p.price = found.price; p.value = found.value; }
+      }
+    } catch {}
+  }));
+  onDone();
+}
+
 function fail(code, detail) { const e = new Error(code); e.code = code; e.detail = detail; throw e; }
 const keys = () => store.get('keys', { openrouter: '', serpapi: '', model: '' });
 
@@ -475,7 +533,10 @@ function runSearches() {
     inflight.add(key);
     look.results[m][i] = { status: 'loading' };
     findPiece(look, p, m === 'used')
-      .then((items) => { look.results[m][i] = { status: 'ok', items, checked: items.some((x) => typeof x.score === 'number') }; })
+      .then((items) => {
+        look.results[m][i] = { status: 'ok', items, checked: items.some((x) => typeof x.score === 'number') };
+        fillPrices(items, () => { saveLooks(); if (S.view === 'look' && S.lookId === look.id) render(); });
+      })
       .catch((e) => { look.results[m][i] = { status: 'error', msg: errorText(e) }; })
       .finally(() => { inflight.delete(key); saveLooks(); if (S.view === 'look' && S.lookId === look.id) render(); });
   });
@@ -553,7 +614,7 @@ function productCard(p) {
       h('button', { class: 'heart', 'aria-label': isSaved(p) ? 'Remove from saved' : 'Save', 'aria-pressed': String(isSaved(p)), onclick: () => toggleSave(p), html: ICON.heart(isSaved(p)) })),
     h('span', { class: 'shop' }, p.source || 'Shop'),
     h('button', { class: 'name', onclick: () => openProduct(p) }, p.title),
-    p.price ? h('span', { class: 'price' }, p.price) : h('span', { class: 'note', style: 'font-size:12px' }, 'Price on shop site'),
+    p.price ? h('span', { class: 'price' }, p.price) : h('span', { class: 'note', style: 'font-size:12px' }, p.priceTried ? 'Price on shop site' : 'Finding price…'),
     fit ? h('span', { class: 'fit' }, (fit.brand + ': ' + fit.note)) : null,
   );
 }
