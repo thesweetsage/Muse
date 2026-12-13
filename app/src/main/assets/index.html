@@ -200,7 +200,7 @@ Return ONLY a JSON object, no other text, in exactly this shape:
     { "name": "short piece name, e.g. Suede fringe jacket",
       "category": "one of: ${CATEGORIES.join(', ')}",
       "details": "one sentence describing exactly how this piece looks: shade, pattern type, fabric, neckline or collar, sleeves, silhouette, length, trims",
-      "queries": ["two different Google searches for this piece in European Portuguese, the way a shopper in Portugal would type them${who ? ` (add \"${department === 'men' ? 'homem' : 'mulher'}\")` : ''}, 4 to 8 words each, e.g. saia midi cetim rosa floral"] }
+      "queries": ["first: an English Google search for this piece${who ? `, starting with \"${who}\"` : ''}, 4 to 8 words, e.g. pale pink floral satin midi skirt", "second: the same piece as a European Portuguese Google search${who ? ` (add \"${department === 'men' ? 'homem' : 'mulher'}\")` : ''}, 4 to 8 words, e.g. saia midi cetim rosa claro floral"] }
   ]
 }
 
@@ -208,9 +208,8 @@ Rules:
 - 3 to 6 pieces, the ones that matter most for recreating the look, most important first.
 - If the photos show different outfits, pick the pieces that best capture what they have in common.
 - Name real garment types, colours and materials. No brand names.
-- Write "summary", "tags", "name" and "details" in English, and the "queries" in European Portuguese.
-- Be precise in the searches: the exact shade (bordô, rosa claro, creme), the exact pattern (xadrez escocês, xadrez vichy, floral pequeno), the fabric (cetim, malha, renda) and the shape details that make the piece recognisable (gola alta, cintura descaída, saia balão, debrum de renda, bico quadrado, fivelas).
-- The two searches should word the piece differently (synonyms, a different key detail first), so together they find more of the right products.
+- Write "summary", "tags", "name" and "details" in English. The first query is in English, the second in European Portuguese.
+- Be precise in the searches: the exact shade (burgundy, pale pink, cream), the exact pattern (tartan, gingham, small scattered florals), the fabric (satin, knit, lace) and the shape details that make the piece recognisable (high neck, drop waist, bubble hem, lace trim, square toe, buckles).
 `;
 }
 
@@ -275,8 +274,9 @@ const isHttps = (u) => typeof u === 'string' && u.startsWith('https://');
 const NOT_SHOPS = /pinterest|instagram|tiktok|facebook|reddit|youtube|wikipedia|tumblr|twitter|x\.com|threads|lemon8|blogspot|wordpress|medium\.com|vogue|elle\.|cosmopolitan|whowhatwear|harpersbazaar|glamour|depositphotos|shutterstock|istock|freepik|alamy|dreamstime|123rf/i;
 
 /* Normal Google image results: product pages from every kind of shop (Shein, Mango, Zara, Temu, Stradivarius…) */
-async function imageSearch(q, secondhand) {
-  const data = await serp({ engine: 'google_images', q: secondhand ? q + ' segunda mão vintage' : q, gl: REGION.gl, hl: REGION.hl, google_domain: REGION.google_domain });
+async function imageSearch(q, secondhand, hl) {
+  const used = hl === 'en' ? ' second hand vintage' : ' segunda mão vintage';
+  const data = await serp({ engine: 'google_images', q: secondhand ? q + used : q, gl: REGION.gl, hl, google_domain: REGION.google_domain });
   const fromImages = (data.images_results || [])
     .filter((p) => !NOT_SHOPS.test((p.source || '') + ' ' + (p.link || '')))
     .map((p) => ({
@@ -295,8 +295,9 @@ async function imageSearch(q, secondhand) {
   return fromShopping.concat(products, products.length < 12 ? others : []);
 }
 
-async function shopSearch(q, secondhand) {
-  const data = await serp({ engine: 'google_shopping', q: secondhand ? q + ' segunda mão vintage' : q, ...REGION });
+async function shopSearch(q, secondhand, hl) {
+  const used = hl === 'en' ? ' second hand vintage' : ' segunda mão vintage';
+  const data = await serp({ engine: 'google_shopping', q: secondhand ? q + used : q, ...REGION, hl });
   return (data.shopping_results || [])
     .map((p) => ({
       title: p.title, source: p.source || '', price: p.price || '',
@@ -364,19 +365,30 @@ Return ONLY JSON: {"scores":[{"i":0,"s":7}, ...]} with one entry for every produ
   }
 }
 
+/* Keep variety: at most `max` products from any one shop */
+function capPerShop(items, max) {
+  const count = {};
+  return items.filter((p) => {
+    const k = (p.source || '').toLowerCase().replace(/^www\./, '').replace(/\s+/g, '');
+    count[k] = (count[k] || 0) + 1;
+    return count[k] <= max;
+  });
+}
+
 async function findPiece(look, piece, secondhand) {
-  const searches = [
-    imageSearch(piece.query, secondhand),
-    shopSearch(piece.query, secondhand).catch(() => []),
-  ];
-  if (piece.alt) searches.push(imageSearch(piece.alt, secondhand).catch(() => []));
+  const lang = profile.searchLang || 'both';
+  const en = piece.query;
+  const pt = piece.alt || piece.query;
+  const searches = [];
+  if (lang !== 'pt') searches.push(imageSearch(en, secondhand, 'en'));
+  if (lang !== 'en') searches.push(imageSearch(pt, secondhand, 'pt-pt').catch(() => []));
+  searches.push(shopSearch(lang === 'pt' ? pt : en, secondhand, lang === 'pt' ? 'pt-pt' : 'en').catch(() => []));
   const lists = await Promise.all(searches);
   // Interleave the searches so each contributes to the products that get checked
   const merged = [];
   for (let j = 0; j < Math.max(...lists.map((l) => l.length)); j++) lists.forEach((l) => { if (l[j]) merged.push(l[j]); });
-  const unique = dedupe(merged);
-  const checked = await visualCheck(look, piece, unique.slice(0, 24));
-  return checked;
+  const varied = capPerShop(dedupe(merged), 3);
+  return visualCheck(look, piece, varied.slice(0, 24));
 }
 
 function errorText(e) {
@@ -678,6 +690,11 @@ function viewSizes() {
           h('button', { class: 'icon-btn plain', 'aria-label': 'Delete note for ' + n.brand, onclick: () => { profile.notes.splice(i, 1); store.set('profile', profile); render(); }, html: ICON.x }))),
         h('div', { class: 'fields' }, brand, note),
         h('button', { class: 'pill', style: 'align-self:flex-start', onclick: addNote }, '+ Add note')),
+      h('section', { style: 'display:flex;flex-direction:column;gap:8px' },
+        h('h2', { style: 'font-size:15px' }, 'Search in'),
+        h('div', { class: 'chips', role: 'group', 'aria-label': 'Search language' },
+          [['both', 'English + Portuguese'], ['en', 'English'], ['pt', 'Portuguese']].map(([v, label]) =>
+            h('button', { class: 'pill', 'aria-pressed': String((profile.searchLang || 'both') === v), onclick: () => { setP('searchLang', v); render(); } }, label)))),
       h('section', { style: 'display:flex;flex-direction:column;gap:8px' },
         h('h2', { style: 'font-size:15px' }, 'Default budget per piece'),
         h('div', { class: 'chips', role: 'group', 'aria-label': 'Budget' },
