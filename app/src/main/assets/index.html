@@ -162,7 +162,7 @@ function toast(msg) {
 /* ---------- API (direct calls through the app; no server) ---------- */
 const CATEGORIES = ['outerwear', 'top', 'bottom', 'jeans', 'dress', 'shoes', 'bag', 'accessory'];
 const DEFAULT_MODEL = 'anthropic/claude-sonnet-5.5';
-const REGION = { location: 'Portugal', gl: 'pt', hl: 'en', google_domain: 'google.pt' };
+const REGION = { location: 'Portugal', gl: 'pt', hl: 'pt-pt', google_domain: 'google.pt' };
 
 const waiting = {};
 let reqSeq = 0;
@@ -200,7 +200,7 @@ Return ONLY a JSON object, no other text, in exactly this shape:
     { "name": "short piece name, e.g. Suede fringe jacket",
       "category": "one of: ${CATEGORIES.join(', ')}",
       "details": "one sentence describing exactly how this piece looks: shade, pattern type, fabric, neckline or collar, sleeves, silhouette, length, trims",
-      "queries": ["two different Google Shopping searches for this piece${who ? `, each starting with \"${who}\"` : ''}, 5 to 9 words each"] }
+      "queries": ["two different Google searches for this piece in European Portuguese, the way a shopper in Portugal would type them${who ? ` (add \"${department === 'men' ? 'homem' : 'mulher'}\")` : ''}, 4 to 8 words each, e.g. saia midi cetim rosa floral"] }
   ]
 }
 
@@ -208,9 +208,10 @@ Rules:
 - 3 to 6 pieces, the ones that matter most for recreating the look, most important first.
 - If the photos show different outfits, pick the pieces that best capture what they have in common.
 - Name real garment types, colours and materials. No brand names.
-- Be precise in the searches: the exact shade (burgundy, oxblood, cream), the exact pattern (tartan, gingham, houndstooth, floral), and the shape details that make the piece recognisable (high neck, drop waist, bubble hem, lace trim, square toe, buckles).
+- Write "summary", "tags", "name" and "details" in English, and the "queries" in European Portuguese.
+- Be precise in the searches: the exact shade (bordô, rosa claro, creme), the exact pattern (xadrez escocês, xadrez vichy, floral pequeno), the fabric (cetim, malha, renda) and the shape details that make the piece recognisable (gola alta, cintura descaída, saia balão, debrum de renda, bico quadrado, fivelas).
 - The two searches should word the piece differently (synonyms, a different key detail first), so together they find more of the right products.
-- Write in English.`;
+`;
 }
 
 async function aiAnalyze(images, department) {
@@ -271,8 +272,31 @@ async function serp(params) {
 }
 const isHttps = (u) => typeof u === 'string' && u.startsWith('https://');
 
+const NOT_SHOPS = /pinterest|instagram|tiktok|facebook|reddit|youtube|wikipedia|tumblr|twitter|x\.com|threads|lemon8|blogspot|wordpress|medium\.com|vogue|elle\.|cosmopolitan|whowhatwear|harpersbazaar|glamour|depositphotos|shutterstock|istock|freepik|alamy|dreamstime|123rf/i;
+
+/* Normal Google image results: product pages from every kind of shop (Shein, Mango, Zara, Temu, Stradivarius…) */
+async function imageSearch(q, secondhand) {
+  const data = await serp({ engine: 'google_images', q: secondhand ? q + ' segunda mão vintage' : q, gl: REGION.gl, hl: REGION.hl, google_domain: REGION.google_domain });
+  const fromImages = (data.images_results || [])
+    .filter((p) => !NOT_SHOPS.test((p.source || '') + ' ' + (p.link || '')))
+    .map((p) => ({
+      title: p.title, source: p.source || '', price: '', value: null,
+      image: p.thumbnail, link: p.link, token: null, product: !!p.is_product,
+    }))
+    .filter((p) => p.title && isHttps(p.image) && isHttps(p.link));
+  // Product pages first, then other shop pages
+  const products = fromImages.filter((p) => p.product);
+  const others = fromImages.filter((p) => !p.product);
+  const fromShopping = (data.shopping_results || []).map((p) => ({
+    title: p.title, source: p.source || '', price: p.price || '',
+    value: typeof p.extracted_price === 'number' ? p.extracted_price : null,
+    image: p.thumbnail, link: p.link || p.product_link, token: null,
+  })).filter((p) => p.title && isHttps(p.image) && isHttps(p.link));
+  return fromShopping.concat(products, products.length < 12 ? others : []);
+}
+
 async function shopSearch(q, secondhand) {
-  const data = await serp({ engine: 'google_shopping', q: secondhand ? q + ' second hand vintage' : q, ...REGION });
+  const data = await serp({ engine: 'google_shopping', q: secondhand ? q + ' segunda mão vintage' : q, ...REGION });
   return (data.shopping_results || [])
     .map((p) => ({
       title: p.title, source: p.source || '', price: p.price || '',
@@ -296,8 +320,9 @@ function dedupe(items) {
   return items.filter((p) => {
     const t = (p.title || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 60) + '|' + (p.source || '').toLowerCase();
     const img = p.image;
-    if (seen.has(t) || seen.has(img)) return false;
-    seen.add(t); seen.add(img);
+    const link = (p.link || '').split('?')[0];
+    if (seen.has(t) || seen.has(img) || seen.has(link)) return false;
+    seen.add(t); seen.add(img); seen.add(link);
     return true;
   });
 }
@@ -305,7 +330,7 @@ function dedupe(items) {
 /* Ask Claude to compare product photos with the inspiration photo and score each one */
 async function visualCheck(look, piece, items) {
   const k = keys();
-  const candidates = items.slice(0, 20);
+  const candidates = items.slice(0, 24);
   if (!candidates.length || !k.openrouter) return items;
   const refs = (look.refs && look.refs.length ? look.refs : look.thumbs).slice(0, 3);
   const content = [{ type: 'text', text:
@@ -314,7 +339,7 @@ async function visualCheck(look, piece, items) {
     .concat([{ type: 'text', text:
 `Below are ${candidates.length} shop products, numbered from 0. Score how closely each one matches that piece as it appears in the photos, from 0 to 10:
 10 = could be the same piece; 7 = clearly the same look (same kind of garment, colour, pattern and shape, small differences); 4 = same kind of garment but a different colour, pattern or shape; 0 = wrong item.
-Colour, pattern type and silhouette matter most. A different shade (bright red instead of burgundy) or a different pattern (gingham instead of tartan) is at most 4.
+Colour, pattern type and silhouette matter most. A different shade (bright red instead of burgundy, hot pink instead of pale pink), a different pattern (gingham instead of tartan, big bold flowers instead of small scattered ones) or a different shape is at most 4. Be strict: most products should score below 7.
 Return ONLY JSON: {"scores":[{"i":0,"s":7}, ...]} with one entry for every product.` }]);
   candidates.forEach((p, i) => {
     content.push({ type: 'text', text: `Product ${i}: ${p.title}` });
@@ -340,13 +365,18 @@ Return ONLY JSON: {"scores":[{"i":0,"s":7}, ...]} with one entry for every produ
 }
 
 async function findPiece(look, piece, secondhand) {
-  const searches = [shopSearch(piece.query, secondhand)];
-  if (piece.alt) searches.push(shopSearch(piece.alt, secondhand).catch(() => []));
+  const searches = [
+    imageSearch(piece.query, secondhand),
+    shopSearch(piece.query, secondhand).catch(() => []),
+  ];
+  if (piece.alt) searches.push(imageSearch(piece.alt, secondhand).catch(() => []));
   const lists = await Promise.all(searches);
-  // Interleave the two searches so both contribute to the products that get checked
+  // Interleave the searches so each contributes to the products that get checked
   const merged = [];
   for (let j = 0; j < Math.max(...lists.map((l) => l.length)); j++) lists.forEach((l) => { if (l[j]) merged.push(l[j]); });
-  return visualCheck(look, piece, dedupe(merged));
+  const unique = dedupe(merged);
+  const checked = await visualCheck(look, piece, unique.slice(0, 24));
+  return checked;
 }
 
 function errorText(e) {
@@ -511,7 +541,7 @@ function productCard(p) {
       h('button', { class: 'heart', 'aria-label': isSaved(p) ? 'Remove from saved' : 'Save', 'aria-pressed': String(isSaved(p)), onclick: () => toggleSave(p), html: ICON.heart(isSaved(p)) })),
     h('span', { class: 'shop' }, p.source || 'Shop'),
     h('button', { class: 'name', onclick: () => openProduct(p) }, p.title),
-    h('span', { class: 'price' }, p.price || ''),
+    p.price ? h('span', { class: 'price' }, p.price) : h('span', { class: 'note', style: 'font-size:12px' }, 'Price on shop site'),
     fit ? h('span', { class: 'fit' }, (fit.brand + ': ' + fit.note)) : null,
   );
 }
@@ -574,13 +604,14 @@ function viewLook() {
         else {
           const items = r.items.filter((x) => x.value == null || x.value <= budget);
           // After the visual check, lead with close matches (score 6+) and keep the rest behind a button
-          const close = r.checked ? items.filter((x) => x.score >= 6) : items.slice(0, 4);
+          const close = r.checked ? items.filter((x) => x.score >= 7) : items.slice(0, 8);
           const noClose = r.checked && items.length > 0 && close.length === 0;
           const first = noClose ? items.slice(0, 4) : close;
           const shown = S.expanded[i] ? items : first;
           const more = items.length - first.length;
           body = items.length
             ? [noClose ? h('p', { class: 'note' }, 'No close matches. These are the nearest. Try Edit search or a higher budget.') : null,
+               !r.checked ? h('p', { class: 'note' }, 'Couldn’t check these against your photo this time, so they aren’t sorted by match.') : null,
                h('div', { class: 'grid' }, shown.map(productCard)),
                more > 0 ? h('button', { class: 'linkbtn', style: 'align-self:flex-start', onclick: () => { S.expanded[i] = !S.expanded[i]; render(); } },
                  S.expanded[i] ? 'Show fewer' : (r.checked ? 'Show ' + more + ' less similar' : 'See all ' + items.length)) : null]
