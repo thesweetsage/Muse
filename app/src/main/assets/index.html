@@ -199,7 +199,8 @@ Return ONLY a JSON object, no other text, in exactly this shape:
   "pieces": [
     { "name": "short piece name, e.g. Suede fringe jacket",
       "category": "one of: ${CATEGORIES.join(', ')}",
-      "query": "a Google Shopping search that would find this piece${who ? `, starting with \"${who}\"` : ''}, with colour, material and cut, 3 to 7 words" }
+      "details": "one sentence describing exactly how this piece looks: shade, pattern type, fabric, neckline or collar, sleeves, silhouette, length, trims",
+      "queries": ["two different Google Shopping searches for this piece${who ? `, each starting with \"${who}\"` : ''}, 5 to 9 words each"] }
   ]
 }
 
@@ -207,6 +208,8 @@ Rules:
 - 3 to 6 pieces, the ones that matter most for recreating the look, most important first.
 - If the photos show different outfits, pick the pieces that best capture what they have in common.
 - Name real garment types, colours and materials. No brand names.
+- Be precise in the searches: the exact shade (burgundy, oxblood, cream), the exact pattern (tartan, gingham, houndstooth, floral), and the shape details that make the piece recognisable (high neck, drop waist, bubble hem, lace trim, square toe, buckles).
+- The two searches should word the piece differently (synonyms, a different key detail first), so together they find more of the right products.
 - Write in English.`;
 }
 
@@ -232,9 +235,18 @@ async function aiAnalyze(images, department) {
     const text = typeof m.content === 'string' ? m.content : (m.content || []).map((x) => x.text || '').join('');
     const out = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
     const pieces = (Array.isArray(out.pieces) ? out.pieces : [])
-      .filter((p) => p && typeof p.name === 'string' && typeof p.query === 'string')
-      .slice(0, 6)
-      .map((p) => ({ name: p.name.slice(0, 60), query: p.query.slice(0, 120), category: CATEGORIES.includes(p.category) ? p.category : 'accessory' }));
+      .map((p) => {
+        const qs = (Array.isArray(p && p.queries) ? p.queries : [p && p.query]).filter((q) => typeof q === 'string' && q.trim());
+        return p && typeof p.name === 'string' && qs.length ? {
+          name: p.name.slice(0, 60),
+          query: qs[0].slice(0, 120),
+          alt: qs[1] ? qs[1].slice(0, 120) : '',
+          details: typeof p.details === 'string' ? p.details.slice(0, 300) : '',
+          category: CATEGORIES.includes(p.category) ? p.category : 'accessory',
+        } : null;
+      })
+      .filter(Boolean)
+      .slice(0, 6);
     if (!pieces.length) throw new Error('none');
     return { summary: String(out.summary || 'Your look').slice(0, 80), tags: (Array.isArray(out.tags) ? out.tags : []).map(String).slice(0, 5), pieces };
   } catch {
@@ -278,6 +290,65 @@ async function storeLinks(token) {
     .filter((s) => isHttps(s.link));
 }
 
+/* Remove repeats: same product listed twice, or the same photo under another title */
+function dedupe(items) {
+  const seen = new Set();
+  return items.filter((p) => {
+    const t = (p.title || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 60) + '|' + (p.source || '').toLowerCase();
+    const img = p.image;
+    if (seen.has(t) || seen.has(img)) return false;
+    seen.add(t); seen.add(img);
+    return true;
+  });
+}
+
+/* Ask Claude to compare product photos with the inspiration photo and score each one */
+async function visualCheck(look, piece, items) {
+  const k = keys();
+  const candidates = items.slice(0, 20);
+  if (!candidates.length || !k.openrouter) return items;
+  const refs = (look.refs && look.refs.length ? look.refs : look.thumbs).slice(0, 3);
+  const content = [{ type: 'text', text:
+`These are outfit inspiration photos. Focus only on this piece in them: ${piece.name}.${piece.details ? ' Details: ' + piece.details : ''}` }]
+    .concat(refs.map((url) => ({ type: 'image_url', image_url: { url } })))
+    .concat([{ type: 'text', text:
+`Below are ${candidates.length} shop products, numbered from 0. Score how closely each one matches that piece as it appears in the photos, from 0 to 10:
+10 = could be the same piece; 7 = clearly the same look (same kind of garment, colour, pattern and shape, small differences); 4 = same kind of garment but a different colour, pattern or shape; 0 = wrong item.
+Colour, pattern type and silhouette matter most. A different shade (bright red instead of burgundy) or a different pattern (gingham instead of tartan) is at most 4.
+Return ONLY JSON: {"scores":[{"i":0,"s":7}, ...]} with one entry for every product.` }]);
+  candidates.forEach((p, i) => {
+    content.push({ type: 'text', text: `Product ${i}: ${p.title}` });
+    content.push({ type: 'image_url', image_url: { url: p.image } });
+  });
+  try {
+    const r = await http('POST', 'https://openrouter.ai/api/v1/chat/completions',
+      { authorization: 'Bearer ' + k.openrouter, 'content-type': 'application/json', 'x-title': 'Muse' },
+      JSON.stringify({ model: k.model || DEFAULT_MODEL, max_tokens: 1200, messages: [{ role: 'user', content }] }));
+    if (r.status !== 200) return items;
+    const data = JSON.parse(r.text);
+    const m = (data.choices && data.choices[0] && data.choices[0].message) || {};
+    const text = typeof m.content === 'string' ? m.content : (m.content || []).map((x) => x.text || '').join('');
+    const out = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
+    const score = {};
+    (out.scores || []).forEach((x) => { if (Number.isInteger(x.i) && typeof x.s === 'number') score[x.i] = x.s; });
+    return candidates
+      .map((p, i) => ({ ...p, score: score[i] ?? 0 }))
+      .sort((a, b) => b.score - a.score);
+  } catch {
+    return items; // if the check fails, show the results unchecked
+  }
+}
+
+async function findPiece(look, piece, secondhand) {
+  const searches = [shopSearch(piece.query, secondhand)];
+  if (piece.alt) searches.push(shopSearch(piece.alt, secondhand).catch(() => []));
+  const lists = await Promise.all(searches);
+  // Interleave the two searches so both contribute to the products that get checked
+  const merged = [];
+  for (let j = 0; j < Math.max(...lists.map((l) => l.length)); j++) lists.forEach((l) => { if (l[j]) merged.push(l[j]); });
+  return visualCheck(look, piece, dedupe(merged));
+}
+
 function errorText(e) {
   if (e.code === 'missing_key') return 'Add your ' + e.detail + ' key at the bottom of Sizes.';
   if (e.code === 'bad_key') return 'Your ' + e.detail + ' key was not accepted. Check it in Sizes.';
@@ -303,7 +374,7 @@ async function addFiles(files) {
   for (const f of files) {
     if (S.pending.length >= 4) { toast('Up to 4 photos per look.'); break; }
     try {
-      S.pending.push({ full: await resize(f, 1100, 0.82), thumb: await resize(f, 220, 0.7) });
+      S.pending.push({ full: await resize(f, 1100, 0.82), ref: await resize(f, 512, 0.75), thumb: await resize(f, 220, 0.7) });
     } catch {
       toast("Couldn't open " + f.name + '. Try a JPEG or PNG.');
     }
@@ -325,6 +396,7 @@ async function analyse() {
       id: String(Date.now()),
       created: new Date().toISOString(),
       thumbs: S.pending.map((p) => p.thumb),
+      refs: S.pending.map((p) => p.ref),
       summary: out.summary, tags: out.tags,
       pieces: out.pieces,
       results: { new: {}, used: {} },
@@ -356,12 +428,12 @@ function runSearches() {
   look.pieces.forEach((p, i) => {
     const r = look.results[m][i];
     if (r && r.status === 'ok') return;
-    const key = look.id + m + i + p.query;
+    const key = look.id + m + i + p.query + (p.alt || '');
     if (inflight.has(key)) return;
     inflight.add(key);
     look.results[m][i] = { status: 'loading' };
-    shopSearch(p.query, m === 'used')
-      .then((items) => { look.results[m][i] = { status: 'ok', items }; })
+    findPiece(look, p, m === 'used')
+      .then((items) => { look.results[m][i] = { status: 'ok', items, checked: items.some((x) => typeof x.score === 'number') }; })
       .catch((e) => { look.results[m][i] = { status: 'error', msg: errorText(e) }; })
       .finally(() => { inflight.delete(key); saveLooks(); if (S.view === 'look' && S.lookId === look.id) render(); });
   });
@@ -379,6 +451,7 @@ function editPiece(i, query) {
   const q = query.trim();
   if (!q) return;
   look.pieces[i].query = q;
+  look.pieces[i].alt = '';
   delete look.results.new[i];
   delete look.results.used[i];
   S.editing = null;
@@ -496,14 +569,21 @@ function viewLook() {
         const sizeKey = SIZE_FOR[p.category];
         const size = sizeKey && profile[sizeKey];
         let body;
-        if (r.status === 'loading') body = h('div', { class: 'grid', 'aria-busy': 'true' }, [0, 1].map(() => h('div', { class: 'skel' })));
+        if (r.status === 'loading') body = [h('p', { class: 'note' }, 'Searching shops and checking matches…'), h('div', { class: 'grid', 'aria-busy': 'true' }, [0, 1].map(() => h('div', { class: 'skel' })))];
         else if (r.status === 'error') body = h('div', { style: 'display:flex;gap:10px;align-items:center;flex-wrap:wrap' }, h('p', { class: 'err' }, r.msg), h('button', { class: 'pill', onclick: () => retryPiece(i) }, 'Try again'));
         else {
           const items = r.items.filter((x) => x.value == null || x.value <= budget);
-          const shown = S.expanded[i] ? items : items.slice(0, 4);
+          // After the visual check, lead with close matches (score 6+) and keep the rest behind a button
+          const close = r.checked ? items.filter((x) => x.score >= 6) : items.slice(0, 4);
+          const noClose = r.checked && items.length > 0 && close.length === 0;
+          const first = noClose ? items.slice(0, 4) : close;
+          const shown = S.expanded[i] ? items : first;
+          const more = items.length - first.length;
           body = items.length
-            ? [h('div', { class: 'grid' }, shown.map(productCard)),
-               items.length > 4 ? h('button', { class: 'linkbtn', style: 'align-self:flex-start', onclick: () => { S.expanded[i] = !S.expanded[i]; render(); } }, S.expanded[i] ? 'Show fewer' : 'See all ' + items.length) : null]
+            ? [noClose ? h('p', { class: 'note' }, 'No close matches. These are the nearest. Try Edit search or a higher budget.') : null,
+               h('div', { class: 'grid' }, shown.map(productCard)),
+               more > 0 ? h('button', { class: 'linkbtn', style: 'align-self:flex-start', onclick: () => { S.expanded[i] = !S.expanded[i]; render(); } },
+                 S.expanded[i] ? 'Show fewer' : (r.checked ? 'Show ' + more + ' less similar' : 'See all ' + items.length)) : null]
             : h('p', { class: 'note' }, r.items.length ? 'Nothing in this price range. Try a higher budget.' : 'No products found. Try editing the search.');
         }
         return h('section', { class: 'piece' },
