@@ -79,6 +79,11 @@ input.in::placeholder{color:#8A8178}
 .fitrow{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:14px;padding:6px 0;border-top:1px solid #EFE9E0}
 .fitrow b{font-weight:500}
 .fitrow span{color:var(--muted);flex:1;text-align:right}
+.swatches{display:flex;gap:3px;flex-shrink:0}
+.swatches span{width:14px;height:54px;border-radius:5px;border:1px solid rgba(0,0,0,.06)}
+.swatches.big{gap:6px}
+.swatches.big span{width:auto;flex:1;height:34px;border-radius:8px}
+.group-title{display:flex;flex-direction:column;gap:2px;margin-top:10px;padding-top:14px;border-top:1px solid var(--line)}
 .empty{text-align:center;padding:40px 10px;color:var(--muted);font-size:15px;line-height:1.5}
 .empty .big{font-family:var(--serif);font-size:26px;color:var(--ink);margin-bottom:6px}
 nav.bottom{position:fixed;left:0;right:0;bottom:0;display:flex;justify-content:center;border-top:1px solid var(--line);background:var(--nav);padding:6px 0 8px;z-index:5}
@@ -135,7 +140,7 @@ function h(tag, attrs, ...kids) {
     else if (k === 'html') el.innerHTML = v; // only used for our own SVG icons
     else el.setAttribute(k, v === true ? '' : v);
   }
-  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid.nodeType ? kid : String(kid));
+  for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) el.append(kid.nodeType ? kid : String(kid));
   return el;
 }
 const ICON = {
@@ -312,6 +317,83 @@ async function aiAnalyze(images, department) {
   }
 }
 
+function wardrobePrompt(style, department) {
+  const who = department === 'men' ? "men's" : department === 'any' ? '' : "women's";
+  return `You are a fashion stylist building a capsule wardrobe for this style: "${style}".${who ? ` It is ${who} clothing.` : ''}
+
+Return ONLY a JSON object, no other text, in exactly this shape:
+{
+  "summary": "the style in 3 to 8 words",
+  "about": "two sentences on what defines this style: silhouettes, fabrics, colours, mood",
+  "palette": ["4 to 6 hex colours that define the style, e.g. #E8D8C4"],
+  "tags": ["3 to 5 short style words"],
+  "pieces": [
+    { "group": "essential or standout",
+      "name": "short piece name, e.g. Cream cable-knit cardigan",
+      "why": "one short sentence on why it matters to this wardrobe or how to wear it",
+      "category": "one of: ${CATEGORIES.join(', ')}",
+      "details": "one sentence describing exactly how this piece looks: shade, pattern type, fabric, neckline or collar, sleeves, silhouette, length, trims",
+      "queries": ["first: an English Google search for this piece${who ? `, starting with \"${who}\"` : ''}, 4 to 8 words", "second: the same piece as a European Portuguese Google search${who ? ` (add \"${department === 'men' ? 'homem' : 'mulher'}\")` : ''}, 4 to 8 words"] }
+  ]
+}
+
+Rules:
+- 7 to 9 "essential" pieces: the versatile must-haves the wardrobe is built on (tops, bottoms, a layer, a dress if it fits the style, shoes, a bag), that mix and match with each other.
+- 3 to 5 "standout" pieces: the statement items that make the style unmistakable and lift the essentials.
+- Essentials first, then standouts.
+- Real garment types, colours and materials. No brand names.
+- Write "summary", "about", "tags", "name", "why" and "details" in English. The first query is in English, the second in European Portuguese.
+- Be precise in the searches: exact shade, pattern type, fabric and the shape details that make the piece recognisable.`;
+}
+
+async function aiWardrobe(style, department) {
+  const k = keys();
+  if (!k.openrouter) fail('missing_key', 'OpenRouter');
+  const r = await http('POST', 'https://openrouter.ai/api/v1/chat/completions',
+    { authorization: 'Bearer ' + k.openrouter, 'content-type': 'application/json', 'x-title': 'Muse' },
+    JSON.stringify({ model: k.model || DEFAULT_MODEL, max_tokens: 3500, messages: [{ role: 'user', content: wardrobePrompt(style, department) }] }));
+  if (r.status === 0) fail('offline');
+  if (r.status === 401) fail('bad_key', 'OpenRouter');
+  if (r.status === 402) fail('no_credit');
+  if (r.status >= 400) {
+    let msg = '';
+    try { msg = JSON.parse(r.text).error.message; } catch { msg = r.text.slice(0, 160); }
+    fail('ai_error', msg);
+  }
+  try {
+    const data = JSON.parse(r.text);
+    const m = (data.choices && data.choices[0] && data.choices[0].message) || {};
+    const text = typeof m.content === 'string' ? m.content : (m.content || []).map((x) => x.text || '').join('');
+    const out = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
+    const pieces = (Array.isArray(out.pieces) ? out.pieces : [])
+      .map((p) => {
+        const qs = (Array.isArray(p && p.queries) ? p.queries : []).filter((q) => typeof q === 'string' && q.trim());
+        return p && typeof p.name === 'string' && qs.length ? {
+          name: p.name.slice(0, 60),
+          group: p.group === 'standout' ? 'standout' : 'essential',
+          why: typeof p.why === 'string' ? p.why.slice(0, 200) : '',
+          query: qs[0].slice(0, 120),
+          alt: qs[1] ? qs[1].slice(0, 120) : '',
+          details: typeof p.details === 'string' ? p.details.slice(0, 300) : '',
+          category: CATEGORIES.includes(p.category) ? p.category : 'accessory',
+        } : null;
+      })
+      .filter(Boolean)
+      .slice(0, 14);
+    if (!pieces.length) throw new Error('none');
+    pieces.sort((a, b) => (a.group === 'standout') - (b.group === 'standout'));
+    return {
+      summary: String(out.summary || style).slice(0, 80),
+      about: String(out.about || '').slice(0, 400),
+      palette: (Array.isArray(out.palette) ? out.palette : []).filter((c) => /^#[0-9a-f]{6}$/i.test(c)).slice(0, 6),
+      tags: (Array.isArray(out.tags) ? out.tags : []).map(String).slice(0, 5),
+      pieces,
+    };
+  } catch {
+    fail('ai_bad_answer');
+  }
+}
+
 async function serp(params) {
   const k = keys();
   if (!k.serpapi) fail('missing_key', 'SerpApi');
@@ -391,12 +473,14 @@ async function visualCheck(look, piece, items) {
   const k = keys();
   const candidates = items.slice(0, 24);
   if (!candidates.length || !k.openrouter) return items;
-  const refs = (look.refs && look.refs.length ? look.refs : look.thumbs).slice(0, 3);
-  const content = [{ type: 'text', text:
-`These are outfit inspiration photos. Focus only on this piece in them: ${piece.name}.${piece.details ? ' Details: ' + piece.details : ''}` }]
+  const refs = (look.refs && look.refs.length ? look.refs : (look.thumbs || [])).slice(0, 3);
+  const intro = refs.length
+    ? `These are outfit inspiration photos. Focus only on this piece in them: ${piece.name}.${piece.details ? ' Details: ' + piece.details : ''}`
+    : `We are looking for this piece for a "${look.summary}" wardrobe: ${piece.name}.${piece.details ? ' It looks like this: ' + piece.details : ''} Judge the products against that description and the style.`;
+  const content = [{ type: 'text', text: intro }]
     .concat(refs.map((url) => ({ type: 'image_url', image_url: { url } })))
     .concat([{ type: 'text', text:
-`Below are ${candidates.length} shop products, numbered from 0. Score how closely each one matches that piece as it appears in the photos, from 0 to 10:
+`Below are ${candidates.length} shop products, numbered from 0. Score how closely each one matches that piece${refs.length ? ' as it appears in the photos' : ' as described'}, from 0 to 10:
 10 = could be the same piece; 7 = clearly the same look (same kind of garment, colour, pattern and shape, small differences); 4 = same kind of garment but a different colour, pattern or shape; 0 = wrong item.
 Colour, pattern type and silhouette matter most. A different shade (bright red instead of burgundy, hot pink instead of pale pink), a different pattern (gingham instead of tartan, big bold flowers instead of small scattered ones) or a different shape is at most 4. Be strict: most products should score below 7.
 Return ONLY JSON: {"scores":[{"i":0,"s":7}, ...]} with one entry for every product.` }]);
@@ -513,6 +597,43 @@ async function analyse() {
   }
 }
 
+async function buildWardrobe() {
+  const style = (S.styleText || '').trim();
+  if (!style) return;
+  S.busy = 'Building your wardrobe…';
+  render();
+  try {
+    const out = await aiWardrobe(style, profile.department);
+    const look = {
+      id: String(Date.now()),
+      kind: 'style',
+      created: new Date().toISOString(),
+      thumbs: [], refs: [],
+      style,
+      summary: out.summary, about: out.about, palette: out.palette, tags: out.tags,
+      pieces: out.pieces,
+      results: { new: {}, used: {} },
+    };
+    looks.unshift(look);
+    saveLooks();
+    S.styleText = '';
+    S.busy = null;
+    openLook(look.id);
+  } catch (e) {
+    S.busy = null;
+    render();
+    toast(errorText(e));
+  }
+}
+
+/* In a wardrobe, products are only searched for the pieces you ask for (each piece uses 3 searches) */
+function wantPiece(indexes) {
+  const look = currentLook();
+  indexes.forEach((i) => { look.pieces[i].wanted = true; });
+  saveLooks();
+  runSearches();
+}
+
 function openLook(id) {
   S.lookId = id; S.view = 'look'; S.editing = null; S.expanded = {};
   render(); window.scrollTo(0, 0);
@@ -526,6 +647,7 @@ function runSearches() {
   const m = mode();
   look.results[m] = look.results[m] || {};
   look.pieces.forEach((p, i) => {
+    if (look.kind === 'style' && !p.wanted) return;
     const r = look.results[m][i];
     if (r && r.status === 'ok') return;
     const key = look.id + m + i + p.query + (p.alt || '');
@@ -638,12 +760,24 @@ function viewHome() {
       h('label', { for: 'files', class: 'add', role: 'button', tabindex: '0', onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } } },
         h('span', { html: ICON.plus }), S.pending.length ? 'Add more photos' : 'Add photos or screenshots'),
       h('button', { class: 'primary', disabled: !S.pending.length, onclick: analyse }, 'Find pieces', h('span', { html: ICON.arrow })),
+      h('section', { class: 'card', style: 'margin-top:6px' },
+        h('span', { class: 'label' }, 'Or build a wardrobe from a style'),
+        h('p', { class: 'note' }, 'Get the must-have pieces and a few standout ones for any style.'),
+        (() => {
+          const inp = h('input', { class: 'in', id: 'style-in', value: S.styleText || '', placeholder: 'e.g. cottagecore, dark academia, 90s minimal', 'aria-label': 'Style',
+            oninput: (e) => { S.styleText = e.target.value; const b = document.getElementById('style-go'); if (b) b.disabled = !e.target.value.trim(); },
+            onkeydown: (e) => { if (e.key === 'Enter') buildWardrobe(); } });
+          return inp;
+        })(),
+        h('button', { class: 'primary', id: 'style-go', disabled: !(S.styleText || '').trim(), onclick: buildWardrobe }, 'Build wardrobe', h('span', { html: ICON.arrow }))),
       looks.length ? h('section', { style: 'display:flex;flex-direction:column;gap:10px;margin-top:8px' },
         h('span', { class: 'label' }, 'Your looks'),
         h('div', { class: 'looks' }, looks.map((l) => h('div', { style: 'display:flex;gap:6px;align-items:center' },
           h('button', { class: 'look-row', onclick: () => openLook(l.id) },
-            h('div', { class: 'thumbs' }, l.thumbs.slice(0, 3).map((t) => h('img', { src: t, alt: '' }))),
-            h('div', {}, h('div', { class: 't' }, l.summary), h('div', { class: 'd' }, l.pieces.length + ' pieces · ' + new Date(l.created).toLocaleDateString()))),
+            l.kind === 'style'
+              ? h('div', { class: 'swatches', 'aria-hidden': 'true' }, (l.palette || []).slice(0, 4).map((c) => h('span', { style: 'background:' + c })))
+              : h('div', { class: 'thumbs' }, l.thumbs.slice(0, 3).map((t) => h('img', { src: t, alt: '' }))),
+            h('div', {}, h('div', { class: 't' }, l.summary), h('div', { class: 'd' }, (l.kind === 'style' ? 'Wardrobe · ' : '') + l.pieces.length + ' pieces · ' + new Date(l.created).toLocaleDateString()))),
           h('button', { class: 'icon-btn plain', 'aria-label': 'Delete look: ' + l.summary, onclick: () => deleteLook(l.id), html: ICON.trash }))))) : null,
     ),
   ];
@@ -657,17 +791,41 @@ function viewLook() {
   return [
     h('header', { class: 'top' },
       h('button', { class: 'icon-btn plain', 'aria-label': 'Back to looks', onclick: () => go('home'), html: ICON.back }),
-      h('h1', { class: 'small' }, 'Your look')),
+      h('h1', { class: 'small' }, look.kind === 'style' ? 'Your wardrobe' : 'Your look')),
     h('main', {},
-      h('section', { class: 'look-head' },
-        h('div', { class: 'thumbs' }, look.thumbs.slice(0, 4).map((t) => h('img', { src: t, alt: '' }))),
-        h('div', {}, h('p', {}, look.summary),
-          look.tags && look.tags.length ? h('div', { class: 'chips', style: 'margin-top:8px;gap:6px' }, look.tags.map((t) => h('span', { class: 'tag' }, t))) : null)),
+      look.kind === 'style'
+        ? h('section', { style: 'display:flex;flex-direction:column;gap:10px' },
+            h('p', { style: 'margin:0;font-family:var(--serif);font-size:24px;line-height:1.15' }, look.summary),
+            look.about ? h('p', { class: 'note', style: 'font-size:14px;color:var(--ink)' }, look.about) : null,
+            look.palette && look.palette.length ? h('div', { class: 'swatches big', 'aria-label': 'Colour palette' }, look.palette.map((c) => h('span', { style: 'background:' + c, title: c }))) : null,
+            look.tags && look.tags.length ? h('div', { class: 'chips', style: 'gap:6px' }, look.tags.map((t) => h('span', { class: 'tag' }, t))) : null,
+            (() => {
+              const todo = look.pieces.map((p, i) => i).filter((i) => !look.pieces[i].wanted);
+              return todo.length ? h('div', { style: 'display:flex;flex-direction:column;gap:6px' },
+                h('button', { class: 'primary', onclick: () => wantPiece(todo) }, 'Find products for all ' + todo.length + ' pieces'),
+                h('p', { class: 'note' }, 'Uses about ' + todo.length * 3 + ' searches. Or tap Find products on the pieces you want.')) : null;
+            })())
+        : h('section', { class: 'look-head' },
+            h('div', { class: 'thumbs' }, look.thumbs.slice(0, 4).map((t) => h('img', { src: t, alt: '' }))),
+            h('div', {}, h('p', {}, look.summary),
+              look.tags && look.tags.length ? h('div', { class: 'chips', style: 'margin-top:8px;gap:6px' }, look.tags.map((t) => h('span', { class: 'tag' }, t))) : null)),
       h('div', { class: 'chips', role: 'group', 'aria-label': 'Filters' },
         [['50', 'Under €50'], ['100', 'Under €100'], ['any', 'Any price']].map(([v, label]) =>
           h('button', { class: 'pill', 'aria-pressed': String(S.budget === v), onclick: () => { S.budget = v; store.set('budget', v); render(); } }, label)),
         h('button', { class: 'pill', 'aria-pressed': String(S.secondhand), onclick: () => { S.secondhand = !S.secondhand; S.expanded = {}; runSearches(); } }, 'Secondhand')),
       look.pieces.map((p, i) => {
+        const groupTitle = look.kind === 'style' && (i === 0 || look.pieces[i - 1].group !== p.group)
+          ? h('div', { class: 'group-title' },
+              h('h2', { style: 'font-family:var(--serif);font-weight:400;font-size:28px' }, p.group === 'standout' ? 'Standout pieces' : 'Must-haves'),
+              h('p', { class: 'note' }, p.group === 'standout' ? 'The statement pieces that make the style.' : 'The versatile basics everything else is built on.'))
+          : null;
+        if (look.kind === 'style' && !p.wanted) {
+          const sizeKey0 = SIZE_FOR[p.category];
+          return [groupTitle, h('section', { class: 'piece card', style: 'gap:6px' },
+            h('div', { class: 'piece-head' }, h('h2', {}, p.name), sizeKey0 && profile[sizeKey0] ? h('span', { class: 'size' }, 'Your size: ' + profile[sizeKey0]) : null),
+            p.why ? h('p', { class: 'note' }, p.why) : null,
+            h('button', { class: 'pill', style: 'align-self:flex-start', onclick: () => wantPiece([i]) }, 'Find products'))];
+        }
         const r = (look.results[m] || {})[i] || { status: 'loading' };
         const sizeKey = SIZE_FOR[p.category];
         const size = sizeKey && profile[sizeKey];
@@ -684,13 +842,13 @@ function viewLook() {
           const more = items.length - first.length;
           body = items.length
             ? [noClose ? h('p', { class: 'note' }, 'No close matches. These are the nearest. Try Edit search or a higher budget.') : null,
-               !r.checked ? h('p', { class: 'note' }, 'Couldn’t check these against your photo this time, so they aren’t sorted by match.') : null,
+               !r.checked ? h('p', { class: 'note' }, 'Couldn’t check these for a match this time, so they aren’t sorted.') : null,
                h('div', { class: 'grid' }, shown.map(productCard)),
                more > 0 ? h('button', { class: 'linkbtn', style: 'align-self:flex-start', onclick: () => { S.expanded[i] = !S.expanded[i]; render(); } },
                  S.expanded[i] ? 'Show fewer' : (r.checked ? 'Show ' + more + ' less similar' : 'See all ' + items.length)) : null]
             : h('p', { class: 'note' }, r.items.length ? 'Nothing in this price range. Try a higher budget.' : 'No products found. Try editing the search.');
         }
-        return h('section', { class: 'piece' },
+        return [groupTitle, h('section', { class: 'piece' },
           h('div', { class: 'piece-head' },
             h('h2', {}, p.name),
             size ? h('span', { class: 'size' }, 'Your size: ' + size) : null,
@@ -700,7 +858,8 @@ function viewLook() {
             setTimeout(() => inp.focus(), 0);
             return h('div', { class: 'edit-row' }, inp, h('button', { class: 'pill', 'aria-pressed': 'true', onclick: () => editPiece(i, inp.value) }, 'Search'));
           })() : null,
-          body);
+          look.kind === 'style' && p.why ? h('p', { class: 'note', style: 'margin-top:-4px' }, p.why) : null,
+          body)];
       }),
       h('p', { class: 'note' }, 'Tap a piece to open it on the shop’s site, where you can check your size is in stock.'),
     ),
