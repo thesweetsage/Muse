@@ -1,0 +1,4 @@
+#Tue Dec 15 21:41:47 UTC 2026
+base.0=/home/runner/work/Muse/Muse/app/build/intermediates/dex/release/mergeDexRelease/classes.dex
+renamed.0=classes.dex
+path.0=classes.dex
